@@ -92,6 +92,15 @@ typedef struct {
 } State;
 
 typedef struct {
+    float x;
+    float y;
+    float z;
+    float matrix[16];
+    float planes[6][4];
+    int show_viewed_player;
+} View;
+
+typedef struct {
     int id;
     char name[MAX_NAME_LENGTH];
     State state;
@@ -134,6 +143,7 @@ typedef struct {
     int height;
     int observe1;
     int observe2;
+    int third_person;
     int flying;
     int item_index;
     int scale;
@@ -533,6 +543,58 @@ Chunk *find_chunk(int p, int q) {
         }
     }
     return 0;
+}
+
+static int camera_blocked(float x, float y, float z, float padding) {
+    // Blocks are centered on integers. Touching a face is allowed.
+    int x0 = floorf(x + 0.5f - padding);
+    int y0 = floorf(y + 0.5f - padding);
+    int z0 = floorf(z + 0.5f - padding);
+    int x1 = ceilf(x + 0.5f + padding) - 1;
+    int y1 = ceilf(y + 0.5f + padding) - 1;
+    int z1 = ceilf(z + 0.5f + padding) - 1;
+    for (int bx = x0; bx <= x1; bx++) {
+        for (int bz = z0; bz <= z1; bz++) {
+            Chunk *chunk = find_chunk(chunked(bx), chunked(bz));
+            if (!chunk) {
+                continue;
+            }
+            for (int by = y0; by <= y1; by++) {
+                if (is_obstacle(map_get(&chunk->map, bx, by, bz))) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static View make_view(const State *s, int third_person) {
+    View view = {.x = s->x, .y = s->y, .z = s->z};
+    if (third_person) {
+        const float max_distance = 4;
+        const float step = 1.0f / 32;
+        // Leave room for the near plane near block faces and corners.
+        const float padding = 0.22f;
+        float vx, vy, vz;
+        get_sight_vector(s->rx, s->ry, &vx, &vy, &vz);
+        for (float distance = step; distance <= max_distance; distance += step) {
+            float x = s->x - vx * distance;
+            float y = s->y - vy * distance;
+            float z = s->z - vz * distance;
+            if (camera_blocked(x, y, z, padding)) {
+                break;
+            }
+            view.x = x;
+            view.y = y;
+            view.z = z;
+            view.show_viewed_player = distance >= 1;
+        }
+    }
+    set_matrix_3d(view.matrix, g->width, g->height, view.x, view.y, view.z,
+        s->rx, s->ry, g->fov, g->ortho, g->render_radius);
+    frustum_planes(view.planes, g->render_radius, view.matrix);
+    return view;
 }
 
 int chunk_distance(Chunk *chunk, int p, int q) {
@@ -1328,14 +1390,7 @@ void force_chunks(Player *player) {
     }
 }
 
-void ensure_chunks_worker(Player *player, Worker *worker) {
-    State *s = &player->state;
-    float matrix[16];
-    set_matrix_3d(
-        matrix, g->width, g->height,
-        s->x, s->y, s->z, s->rx, s->ry, g->fov, g->ortho, g->render_radius);
-    float planes[6][4];
-    frustum_planes(planes, g->render_radius, matrix);
+void ensure_chunks_worker(const State *s, Worker *worker, View *view) {
     int p = chunked(s->x);
     int q = chunked(s->z);
     int r = g->create_radius;
@@ -1356,7 +1411,7 @@ void ensure_chunks_worker(Player *player, Worker *worker) {
                 continue;
             }
             int distance = MAX(ABS(dp), ABS(dq));
-            int invisible = !chunk_visible(planes, a, b, 0, 256);
+            int invisible = !chunk_visible(view->planes, a, b, 0, 256);
             int priority = 0;
             if (chunk) {
                 priority = chunk->buffer && chunk->dirty;
@@ -1415,17 +1470,19 @@ void ensure_chunks_worker(Player *player, Worker *worker) {
     cnd_signal(&worker->cnd);
 }
 
-void ensure_chunks(Player *player) {
+static View prepare_view(Player *player, int third_person) {
     check_workers();
     force_chunks(player);
+    View view = make_view(&player->state, third_person);
     for (int i = 0; i < WORKERS; i++) {
         Worker *worker = g->workers + i;
         mtx_lock(&worker->mtx);
         if (worker->state == WORKER_IDLE) {
-            ensure_chunks_worker(player, worker);
+            ensure_chunks_worker(&player->state, worker, &view);
         }
         mtx_unlock(&worker->mtx);
     }
+    return view;
 }
 
 int worker_run(void *arg) {
@@ -1606,22 +1663,15 @@ void builder_block(int x, int y, int z, int w) {
     }
 }
 
-int render_chunks(Attrib *attrib, Player *player) {
+int render_chunks(Attrib *attrib, Player *player, View *view) {
     int result = 0;
     State *s = &player->state;
-    ensure_chunks(player);
     int p = chunked(s->x);
     int q = chunked(s->z);
     float light = get_daylight();
-    float matrix[16];
-    set_matrix_3d(
-        matrix, g->width, g->height,
-        s->x, s->y, s->z, s->rx, s->ry, g->fov, g->ortho, g->render_radius);
-    float planes[6][4];
-    frustum_planes(planes, g->render_radius, matrix);
     glUseProgram(attrib->program);
-    glUniformMatrix4fv(attrib->matrix, 1, GL_FALSE, matrix);
-    glUniform3f(attrib->camera, s->x, s->y, s->z);
+    glUniformMatrix4fv(attrib->matrix, 1, GL_FALSE, view->matrix);
+    glUniform3f(attrib->camera, view->x, view->y, view->z);
     glUniform1i(attrib->sampler, 0);
     glUniform1i(attrib->extra1, 2);
     glUniform1f(attrib->extra2, light);
@@ -1634,7 +1684,7 @@ int render_chunks(Attrib *attrib, Player *player) {
             continue;
         }
         if (!chunk_visible(
-            planes, chunk->p, chunk->q, chunk->miny, chunk->maxy))
+            view->planes, chunk->p, chunk->q, chunk->miny, chunk->maxy))
         {
             continue;
         }
@@ -1644,18 +1694,12 @@ int render_chunks(Attrib *attrib, Player *player) {
     return result;
 }
 
-void render_signs(Attrib *attrib, Player *player) {
+void render_signs(Attrib *attrib, Player *player, View *view) {
     State *s = &player->state;
     int p = chunked(s->x);
     int q = chunked(s->z);
-    float matrix[16];
-    set_matrix_3d(
-        matrix, g->width, g->height,
-        s->x, s->y, s->z, s->rx, s->ry, g->fov, g->ortho, g->render_radius);
-    float planes[6][4];
-    frustum_planes(planes, g->render_radius, matrix);
     glUseProgram(attrib->program);
-    glUniformMatrix4fv(attrib->matrix, 1, GL_FALSE, matrix);
+    glUniformMatrix4fv(attrib->matrix, 1, GL_FALSE, view->matrix);
     glUniform1i(attrib->sampler, 3);
     glUniform1i(attrib->extra1, 1);
     for (int i = 0; i < g->chunk_count; i++) {
@@ -1664,7 +1708,7 @@ void render_signs(Attrib *attrib, Player *player) {
             continue;
         }
         if (!chunk_visible(
-            planes, chunk->p, chunk->q, chunk->miny, chunk->maxy))
+            view->planes, chunk->p, chunk->q, chunk->miny, chunk->maxy))
         {
             continue;
         }
@@ -1672,7 +1716,7 @@ void render_signs(Attrib *attrib, Player *player) {
     }
 }
 
-void render_sign(Attrib *attrib, Player *player) {
+void render_sign(Attrib *attrib, Player *player, const View *view) {
     if (!g->typing || g->typing_buffer[0] != CRAFT_KEY_SIGN) {
         return;
     }
@@ -1680,13 +1724,8 @@ void render_sign(Attrib *attrib, Player *player) {
     if (!hit_test_face(player, &x, &y, &z, &face)) {
         return;
     }
-    State *s = &player->state;
-    float matrix[16];
-    set_matrix_3d(
-        matrix, g->width, g->height,
-        s->x, s->y, s->z, s->rx, s->ry, g->fov, g->ortho, g->render_radius);
     glUseProgram(attrib->program);
-    glUniformMatrix4fv(attrib->matrix, 1, GL_FALSE, matrix);
+    glUniformMatrix4fv(attrib->matrix, 1, GL_FALSE, view->matrix);
     glUniform1i(attrib->sampler, 3);
     glUniform1i(attrib->extra1, 1);
     char text[MAX_SIGN_LENGTH];
@@ -1699,20 +1738,15 @@ void render_sign(Attrib *attrib, Player *player) {
     del_buffer(buffer);
 }
 
-void render_players(Attrib *attrib, Player *player) {
-    State *s = &player->state;
-    float matrix[16];
-    set_matrix_3d(
-        matrix, g->width, g->height,
-        s->x, s->y, s->z, s->rx, s->ry, g->fov, g->ortho, g->render_radius);
+void render_players(Attrib *attrib, Player *player, const View *view) {
     glUseProgram(attrib->program);
-    glUniformMatrix4fv(attrib->matrix, 1, GL_FALSE, matrix);
-    glUniform3f(attrib->camera, s->x, s->y, s->z);
+    glUniformMatrix4fv(attrib->matrix, 1, GL_FALSE, view->matrix);
+    glUniform3f(attrib->camera, view->x, view->y, view->z);
     glUniform1i(attrib->sampler, 0);
     glUniform1f(attrib->timer, time_of_day());
     for (int i = 0; i < g->player_count; i++) {
         Player *other = g->players + i;
-        if (other != player) {
+        if (other != player || view->show_viewed_player) {
             draw_player(attrib, other);
         }
     }
@@ -1731,19 +1765,15 @@ void render_sky(Attrib *attrib, Player *player, GLuint buffer) {
     draw_triangles_3d(attrib, buffer, 512 * 3);
 }
 
-void render_wireframe(Attrib *attrib, Player *player) {
+void render_wireframe(Attrib *attrib, Player *player, const View *view) {
     State *s = &player->state;
-    float matrix[16];
-    set_matrix_3d(
-        matrix, g->width, g->height,
-        s->x, s->y, s->z, s->rx, s->ry, g->fov, g->ortho, g->render_radius);
     int hx, hy, hz;
     int hw = hit_test(0, s->x, s->y, s->z, s->rx, s->ry, &hx, &hy, &hz);
     if (is_obstacle(hw)) {
         glUseProgram(attrib->program);
         glLineWidth(1);
         glEnable(GL_COLOR_LOGIC_OP);
-        glUniformMatrix4fv(attrib->matrix, 1, GL_FALSE, matrix);
+        glUniformMatrix4fv(attrib->matrix, 1, GL_FALSE, view->matrix);
         GLuint wireframe_buffer = gen_wireframe_buffer(hx, hy, hz, 0.53);
         draw_lines(attrib, wireframe_buffer, 3, 24);
         del_buffer(wireframe_buffer);
@@ -2247,6 +2277,9 @@ void on_key(GLFWwindow *window, int key, int scancode, int action, int mods) {
         }
     }
     if (!g->typing) {
+        if (key == CRAFT_KEY_PERSPECTIVE) {
+            g->third_person = !g->third_person;
+        }
         if (key == CRAFT_KEY_FLY) {
             g->flying = !g->flying;
         }
@@ -2572,6 +2605,7 @@ void reset_model() {
     g->player_count = 0;
     g->observe1 = 0;
     g->observe2 = 0;
+    g->third_person = 0;
     g->flying = 0;
     g->item_index = 0;
     memset(g->typing_buffer, 0, sizeof(char) * MAX_TEXT_LENGTH);
@@ -2828,23 +2862,24 @@ int main(int argc, char **argv) {
                 interpolate_player(g->players + i);
             }
             Player *player = g->players + g->observe1;
+            View view = prepare_view(player, g->third_person);
 
             // RENDER 3-D SCENE //
             glClear(GL_COLOR_BUFFER_BIT);
             glClear(GL_DEPTH_BUFFER_BIT);
             render_sky(&sky_attrib, player, sky_buffer);
             glClear(GL_DEPTH_BUFFER_BIT);
-            int face_count = render_chunks(&block_attrib, player);
-            render_signs(&text_attrib, player);
-            render_sign(&text_attrib, player);
-            render_players(&block_attrib, player);
+            int face_count = render_chunks(&block_attrib, player, &view);
+            render_signs(&text_attrib, player, &view);
+            render_sign(&text_attrib, player, &view);
+            render_players(&block_attrib, player, &view);
             if (SHOW_WIREFRAME) {
-                render_wireframe(&line_attrib, player);
+                render_wireframe(&line_attrib, player, &view);
             }
 
             // RENDER HUD //
             glClear(GL_DEPTH_BUFFER_BIT);
-            if (SHOW_CROSSHAIRS) {
+            if (SHOW_CROSSHAIRS && !g->third_person) {
                 render_crosshairs(&line_attrib);
             }
             if (SHOW_ITEM) {
@@ -2921,11 +2956,12 @@ int main(int argc, char **argv) {
                 g->ortho = 0;
                 g->fov = 65;
 
+                View inset = prepare_view(player, 0);
                 render_sky(&sky_attrib, player, sky_buffer);
                 glClear(GL_DEPTH_BUFFER_BIT);
-                render_chunks(&block_attrib, player);
-                render_signs(&text_attrib, player);
-                render_players(&block_attrib, player);
+                render_chunks(&block_attrib, player, &inset);
+                render_signs(&text_attrib, player, &inset);
+                render_players(&block_attrib, player, &inset);
                 glClear(GL_DEPTH_BUFFER_BIT);
                 if (SHOW_PLAYER_NAMES) {
                     render_text(&text_attrib, ALIGN_CENTER,

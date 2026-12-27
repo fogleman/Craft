@@ -103,6 +103,7 @@ python server.py [HOST [PORT]]
 - ZXCVBN to move in exact directions along the XYZ axes.
 - Left shift to zoom.
 - F to show the scene in orthographic mode.
+- F5 to switch the main view between first person and rear third person.
 - O to observe players in the main view.
 - P to observe players in the picture-in-picture view.
 - T to type text into chat.

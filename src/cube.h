@@ -16,9 +16,11 @@ void make_plant(
     float *data, float ao, float light,
     float px, float py, float pz, float n, int w, float rotation);
 
+#define PLAYER_FACES (6 * 6)
+
 void make_player(
     float *data,
-    float x, float y, float z, float rx, float ry);
+    float x, float y, float z, float rx, float ry, float swing);
 
 void make_cube_wireframe(
     float *data, float x, float y, float z, float n);

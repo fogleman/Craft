@@ -157,35 +157,72 @@ void make_plant(
     mat_apply(data, ma, 24, 0, 10);
 }
 
-void make_player(
-    float *data,
-    float x, float y, float z, float rx, float ry)
+typedef struct {
+    float x;
+    float y;
+    float center;
+    float half_width;
+    float half_height;
+    float half_depth;
+    int tiles[6];
+} PlayerPart;
+
+static void make_player_part(float *data, const PlayerPart *part, float angle)
 {
     float ao[6][4] = {0};
     float light[6][4] = {
-        {0.8, 0.8, 0.8, 0.8},
-        {0.8, 0.8, 0.8, 0.8},
-        {0.8, 0.8, 0.8, 0.8},
-        {0.8, 0.8, 0.8, 0.8},
-        {0.8, 0.8, 0.8, 0.8},
-        {0.8, 0.8, 0.8, 0.8}
+        {0.45f, 0.45f, 0.45f, 0.45f},
+        {0.45f, 0.45f, 0.45f, 0.45f},
+        {0.45f, 0.45f, 0.45f, 0.45f},
+        {0.45f, 0.45f, 0.45f, 0.45f},
+        {0.45f, 0.45f, 0.45f, 0.45f},
+        {0.45f, 0.45f, 0.45f, 0.45f}
     };
+    const int *tiles = part->tiles;
     make_cube_faces(
         data, ao, light,
         1, 1, 1, 1, 1, 1,
-        226, 224, 241, 209, 225, 227,
-        0, 0, 0, 0.4);
-    float ma[16];
-    float mb[16];
-    mat_identity(ma);
-    mat_rotate(mb, 0, 1, 0, rx);
-    mat_multiply(ma, mb, ma);
-    mat_rotate(mb, cosf(rx), 0, sinf(rx), -ry);
-    mat_multiply(ma, mb, ma);
-    mat_apply(data, ma, 36, 3, 10);
-    mat_translate(mb, x, y, z);
-    mat_multiply(ma, mb, ma);
-    mat_apply(data, ma, 36, 0, 10);
+        tiles[0], tiles[1], tiles[2], tiles[3], tiles[4], tiles[5],
+        0, 0, 0, 1);
+    for (int i = 0; i < 36; i++) {
+        float *vertex = data + i * 10;
+        vertex[0] *= part->half_width;
+        vertex[1] = vertex[1] * part->half_height + part->center;
+        vertex[2] *= part->half_depth;
+    }
+
+    float rotation[16], translation[16];
+    mat_rotate(rotation, 1, 0, 0, angle);
+    mat_apply(data, rotation, 36, 3, 10);
+    mat_translate(translation, part->x, part->y, 0);
+    mat_multiply(rotation, translation, rotation);
+    mat_apply(data, rotation, 36, 0, 10);
+}
+
+void make_player(
+    float *data, float x, float y, float z, float rx, float ry, float swing)
+{
+    // Pivots sit at the head, shoulders, and hips. The eye is at y = 0.
+    // The tiles are ordered left, right, top, bottom, front, and back.
+    static const PlayerPart parts[] = {
+        { 0,     0,      0,      0.23f,  0.23f, 0.23f, {1, 1, 2, 3, 0, 2}},
+        { 0,    -0.22f, -0.24f,  0.21f,  0.24f, 0.12f, {6, 6, 6, 6, 4, 5}},
+        {-0.29f,-0.25f, -0.24f,  0.075f, 0.25f, 0.10f, {7, 7, 6, 3, 7, 7}},
+        { 0.29f,-0.25f, -0.24f,  0.075f, 0.25f, 0.10f, {7, 7, 6, 3, 7, 7}},
+        {-0.11f,-0.70f, -0.275f, 0.105f, 0.28f, 0.105f, {8, 8, 8, 9, 8, 8}},
+        { 0.11f,-0.70f, -0.275f, 0.105f, 0.28f, 0.105f, {8, 8, 8, 9, 8, 8}}
+    };
+    const float angles[] = {-ry, 0, swing, -swing, -swing, swing};
+    for (int i = 0; i < PLAYER_FACES / 6; i++) {
+        make_player_part(data + i * 36 * 10, parts + i, angles[i]);
+    }
+
+    float rotation[16], translation[16];
+    mat_rotate(rotation, 0, 1, 0, rx);
+    mat_apply(data, rotation, PLAYER_FACES * 6, 3, 10);
+    mat_translate(translation, x, y, z);
+    mat_multiply(rotation, translation, rotation);
+    mat_apply(data, rotation, PLAYER_FACES * 6, 0, 10);
 }
 
 void make_cube_wireframe(float *data, float x, float y, float z, float n) {

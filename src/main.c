@@ -107,6 +107,8 @@ typedef struct {
     State state1;
     State state2;
     GLuint buffer;
+    float walk_phase;
+    float walk_amount;
 } Player;
 
 typedef struct {
@@ -287,10 +289,24 @@ GLuint gen_plant_buffer(float x, float y, float z, float n, int w) {
     return gen_faces(10, 4, data);
 }
 
-GLuint gen_player_buffer(float x, float y, float z, float rx, float ry) {
-    GLfloat *data = malloc_faces(10, 6);
-    make_player(data, x, y, z, rx, ry);
-    return gen_faces(10, 6, data);
+static void update_walk_animation(Player *player, float distance, float dt) {
+    float target = dt > 0 ? MIN(distance / (dt * 5), 1) : 0;
+    player->walk_amount += (target - player->walk_amount) * (1 - expf(-18 * dt));
+    player->walk_phase = fmodf(player->walk_phase + distance * 2 * PI / 2.8f,
+        2 * PI);
+}
+
+static void update_player_buffer(Player *player) {
+    const State *s = &player->state;
+    float swing = sinf(player->walk_phase) * player->walk_amount * 0.65f;
+    GLfloat data[PLAYER_FACES * 6 * 10];
+    make_player(data, s->x, s->y, s->z, s->rx, s->ry, swing);
+    if (!player->buffer) {
+        glGenBuffers(1, &player->buffer);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, player->buffer);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(data), data, GL_STREAM_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
 GLuint gen_text_buffer(float x, float y, float n, char *text) {
@@ -415,7 +431,7 @@ void draw_plant(Attrib *attrib, GLuint buffer) {
 }
 
 void draw_player(Attrib *attrib, Player *player) {
-    draw_cube(attrib, player->buffer);
+    draw_triangles_3d_ao(attrib, player->buffer, PLAYER_FACES * 6);
 }
 
 Player *find_player(int id) {
@@ -429,30 +445,21 @@ Player *find_player(int id) {
 }
 
 void update_player(Player *player,
-    float x, float y, float z, float rx, float ry, int interpolate)
+    float x, float y, float z, float rx, float ry)
 {
-    if (interpolate) {
-        State *s1 = &player->state1;
-        State *s2 = &player->state2;
-        memcpy(s1, s2, sizeof(State));
-        s2->x = x; s2->y = y; s2->z = z; s2->rx = rx; s2->ry = ry;
-        s2->t = glfwGetTime();
-        if (s2->rx - s1->rx > PI) {
-            s1->rx += 2 * PI;
-        }
-        if (s1->rx - s2->rx > PI) {
-            s1->rx -= 2 * PI;
-        }
+    State *s1 = &player->state1;
+    State *s2 = &player->state2;
+    *s1 = *s2;
+    *s2 = (State){x, y, z, rx, ry, glfwGetTime()};
+    if (s2->rx - s1->rx > PI) {
+        s1->rx += 2 * PI;
     }
-    else {
-        State *s = &player->state;
-        s->x = x; s->y = y; s->z = z; s->rx = rx; s->ry = ry;
-        del_buffer(player->buffer);
-        player->buffer = gen_player_buffer(s->x, s->y, s->z, s->rx, s->ry);
+    if (s1->rx - s2->rx > PI) {
+        s1->rx -= 2 * PI;
     }
 }
 
-void interpolate_player(Player *player) {
+void interpolate_player(Player *player, float dt) {
     State *s1 = &player->state1;
     State *s2 = &player->state2;
     float t1 = s2->t - s1->t;
@@ -460,14 +467,21 @@ void interpolate_player(Player *player) {
     t1 = MIN(t1, 1);
     t1 = MAX(t1, 0.1);
     float p = MIN(t2 / t1, 1);
-    update_player(
-        player,
+    State next = {
         s1->x + (s2->x - s1->x) * p,
         s1->y + (s2->y - s1->y) * p,
         s1->z + (s2->z - s1->z) * p,
         s1->rx + (s2->rx - s1->rx) * p,
         s1->ry + (s2->ry - s1->ry) * p,
-        0);
+        0
+    };
+    const State *previous = &player->state;
+    float distance = hypotf(next.x - previous->x, next.z - previous->z);
+    // Remote updates carry positions, so estimate walking from level motion.
+    int walking = player->buffer && distance <= 12 * dt &&
+        fabsf(next.y - previous->y) <= dt;
+    update_walk_animation(player, walking ? distance : 0, dt);
+    player->state = next;
 }
 
 void delete_player(int id) {
@@ -1742,7 +1756,7 @@ void render_players(Attrib *attrib, Player *player, const View *view) {
     glUseProgram(attrib->program);
     glUniformMatrix4fv(attrib->matrix, 1, GL_FALSE, view->matrix);
     glUniform3f(attrib->camera, view->x, view->y, view->z);
-    glUniform1i(attrib->sampler, 0);
+    glUniform1i(attrib->sampler, 4);
     glUniform1f(attrib->timer, time_of_day());
     for (int i = 0; i < g->player_count; i++) {
         Player *other = g->players + i;
@@ -2443,7 +2457,11 @@ void handle_mouse_input() {
 
 void handle_movement(double dt) {
     static float dy = 0;
-    State *s = &g->players->state;
+    Player *player = g->players;
+    State *s = &player->state;
+    float start_x = s->x;
+    float start_z = s->z;
+    int grounded = 0;
     int sz = 0;
     int sx = 0;
     if (!g->typing) {
@@ -2492,13 +2510,17 @@ void handle_movement(double dt) {
         s->x += vx;
         s->y += vy + dy * ut;
         s->z += vz;
-        if (collide(2, &s->x, &s->y, &s->z)) {
+        int vertical_collision = collide(2, &s->x, &s->y, &s->z);
+        grounded = vertical_collision && dy < 0;
+        if (vertical_collision) {
             dy = 0;
         }
     }
     if (s->y < 0) {
         s->y = highest_block(s->x, s->z) + 2;
     }
+    float distance = hypotf(s->x - start_x, s->z - start_z);
+    update_walk_animation(player, grounded ? distance : 0, dt);
 }
 
 void parse_buffer(char *buffer) {
@@ -2541,13 +2563,12 @@ void parse_buffer(char *buffer) {
             if (!player && g->player_count < MAX_PLAYERS) {
                 player = g->players + g->player_count;
                 g->player_count++;
-                player->id = pid;
-                player->buffer = 0;
+                *player = (Player){.id = pid};
                 snprintf(player->name, MAX_NAME_LENGTH, "player%d", pid);
-                update_player(player, px, py, pz, prx, pry, 1); // twice
+                update_player(player, px, py, pz, prx, pry); // twice
             }
             if (player) {
-                update_player(player, px, py, pz, prx, pry, 1);
+                update_player(player, px, py, pz, prx, pry);
             }
         }
         if (sscanf(line, "D,%d", &pid) == 1) {
@@ -2684,6 +2705,14 @@ int main(int argc, char **argv) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     load_png_texture("textures/sign.png");
+
+    GLuint player_texture;
+    glGenTextures(1, &player_texture);
+    glActiveTexture(GL_TEXTURE4);
+    glBindTexture(GL_TEXTURE_2D, player_texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    load_png_texture("textures/player.png");
 
     // LOAD SHADERS //
     Attrib block_attrib = {0};
@@ -2856,10 +2885,11 @@ int main(int argc, char **argv) {
             g->observe1 = g->observe1 % g->player_count;
             g->observe2 = g->observe2 % g->player_count;
             delete_chunks();
-            del_buffer(me->buffer);
-            me->buffer = gen_player_buffer(s->x, s->y, s->z, s->rx, s->ry);
             for (int i = 1; i < g->player_count; i++) {
-                interpolate_player(g->players + i);
+                interpolate_player(g->players + i, dt);
+            }
+            for (int i = 0; i < g->player_count; i++) {
+                update_player_buffer(g->players + i);
             }
             Player *player = g->players + g->observe1;
             View view = prepare_view(player, g->third_person);
